@@ -27,13 +27,46 @@ const wss = new WebSocketServer({ server });
 const wsidToSocket = new Map();
 // ws -> wsid
 const socketToWsid = new WeakMap();
+const rooms = new Map(); // roomId -> Set<ws>
+function validRoomId(id) {
+  return typeof id === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(id);
+}
+// Track which room a socket is in
+const socketToRoom = new WeakMap();
+
+function joinRoom(ws, roomId) {
+  if (!validRoomId(roomId)) {
+    ws.send(JSON.stringify({ type: "error", error: "Invalid room id" }));
+    return;
+  }
+  // Leave previous
+  const oldRoom = socketToRoom.get(ws);
+  if (oldRoom && rooms.has(oldRoom)) {
+    rooms.get(oldRoom).delete(ws);
+  }
+  // Ensure room exists
+  if (!rooms.has(roomId)) rooms.set(roomId, new Set());
+  rooms.get(roomId).add(ws);
+  socketToRoom.set(ws, roomId);
+  ws.send(JSON.stringify({ type: "joined", room: roomId }));
+}
+
+function broadcastToRoom(roomId, payload, exceptWs = null) {
+  const members = rooms.get(roomId);
+  if (!members) return;
+  for (const client of members) {
+    if (client.readyState === client.OPEN && client !== exceptWs) {
+      client.send(JSON.stringify(payload));
+    }
+  }
+}
 
 wss.on("connection", function connection(ws, req) {
   console.log("New client incoming");
 
   ws.isAlive = true;
   ws.on("pong", () => {
-    console.log("pong")
+    console.log("pong");
     ws.isAlive = true;
   });
 
@@ -42,6 +75,7 @@ wss.on("connection", function connection(ws, req) {
   const { query } = url.parse(req.url, true);
   const token = query?.token;
   let clientWsid = query?.wsid;
+  const initialRoom = query?.room;
 
   // 1) Verify JWT
   try {
@@ -73,11 +107,14 @@ wss.on("connection", function connection(ws, req) {
   // Register this socket
   wsidToSocket.set(clientWsid, ws);
   socketToWsid.set(ws, clientWsid);
+  // Join initial room if provided
+  if (initialRoom) joinRoom(ws, initialRoom);
 
   console.log("New client connected", {
     user: ws.user?.id,
     wsid: clientWsid,
     ip: req.socket.remoteAddress,
+    room: socketToRoom.get(ws) || null,
   });
 
   // Let client know its wsid (so it can persist it)
@@ -85,19 +122,56 @@ wss.on("connection", function connection(ws, req) {
 
   // --- Message handling ---
   ws.on("message", (data) => {
-    const text = data.toString();
-    console.log("Received:", { wsid: clientWsid, user: ws.user?.id, text });
+    let msg;
+    try {
+      msg = JSON.parse(data.toString());
+    } catch {
+      msg = { type: "text", text: data.toString() };
+    }
 
-    // Echo back tagged with wsid (you can broadcast or route here)
-    ws.send(JSON.stringify({ type: "echo", wsid: clientWsid, text }));
+    const wsid = socketToWsid.get(ws);
+    const roomId = socketToRoom.get(ws);
+
+    // Commands
+    if (msg.type === "join" && msg.room) {
+      joinRoom(ws, msg.room);
+      return;
+    }
+    if (msg.type === "leave") {
+      const r = socketToRoom.get(ws);
+      if (r && rooms.has(r)) rooms.get(r).delete(ws);
+      socketToRoom.delete(ws);
+      ws.send(JSON.stringify({ type: "left" }));
+      return;
+    }
+
+    // Chat message (scoped to room if in one; else echo to sender)
+    const payload = {
+      type: "chat",
+      wsid,
+      user: ws.user?.id,
+      room: roomId || null,
+      text: msg.text ?? (typeof msg === "string" ? msg : (msg?.message ?? "")),
+      ts: Date.now(),
+    };
+
+    if (roomId) {
+      // broadcast within the room
+      broadcastToRoom(roomId, payload);
+    } else {
+      // not in a room: just echo back
+      ws.send(JSON.stringify(payload));
+    }
   });
 
   ws.on("close", (code, reason) => {
-    const thisId = socketToWsid.get(ws);
-    const current = wsidToSocket.get(thisId);
-    if (current === ws) wsidToSocket.delete(thisId);
+    const id = socketToWsid.get(ws);
+    const roomId = socketToRoom.get(ws);
+    if (wsidToSocket.get(id) === ws) wsidToSocket.delete(id);
+    if (roomId && rooms.has(roomId)) rooms.get(roomId).delete(ws);
+    socketToRoom.delete(ws);
     console.log("Client disconnected", {
-      wsid: thisId,
+      wsid: id,
       code,
       reason: reason?.toString(),
     });
@@ -109,10 +183,13 @@ wss.on("connection", function connection(ws, req) {
 });
 
 // Heartbeat to kill dead connections
+// Heartbeat
 const interval = setInterval(() => {
   wss.clients.forEach((ws) => {
     if (ws.isAlive === false) {
       const id = socketToWsid.get(ws);
+      const roomId = socketToRoom.get(ws);
+      if (roomId && rooms.has(roomId)) rooms.get(roomId).delete(ws);
       wsidToSocket.delete(id);
       return ws.terminate();
     }
@@ -121,7 +198,7 @@ const interval = setInterval(() => {
   });
 }, 30000);
 
-wss.on("close", () => clearInterval(interval));
+wss.on('close', () => clearInterval(interval));
 
 app.post("/auth/login", (req, res) => {
   const { username = "guest" } = req.body || {};

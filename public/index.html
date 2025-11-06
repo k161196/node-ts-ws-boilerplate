@@ -1,0 +1,235 @@
+
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>WS Sticky Chat (JWT + wsid + rooms)</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <style>
+      body {
+        font-family: system-ui, Arial, sans-serif;
+        margin: 2rem;
+      }
+      input, button {
+        padding: 0.4rem 0.6rem;
+        margin: 0.2rem;
+      }
+      h1 { margin-bottom: 1rem; }
+
+      /* Log styles */
+      .log {
+        border: 1px solid #ddd;
+        padding: 0.5rem;
+        height: 300px;
+        overflow: auto;
+        background: #fafafa;
+        font-family: monospace;
+        font-size: 13px;
+      }
+      .log-entry {
+        display: flex;
+        gap: 0.5rem;
+        align-items: flex-start;
+        border-bottom: 1px dotted #eee;
+        padding: 3px 0;
+      }
+      .log-entry:last-child {
+        border-bottom: none;
+      }
+      .badge {
+        font-size: 11px;
+        padding: 2px 6px;
+        border-radius: 999px;
+        border: 1px solid #ccc;
+      }
+      .badge.info { background: #e8eaf6; }
+      .badge.in { background: #e8f5e9; }
+      .badge.out { background: #e3f2fd; }
+      .badge.err { background: #ffebee; }
+      .time {
+        font-size: 11px;
+        color: #555;
+        width: 60px;
+      }
+      .text {
+        flex: 1;
+        word-break: break-word;
+      }
+      .text pre {
+        margin: 2px 0 0;
+        font-size: 12px;
+        white-space: pre-wrap;
+      }
+      .log-controls {
+        margin-bottom: 0.3rem;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>WS Sticky Chat (JWT + wsid + rooms)</h1>
+
+    <div>
+      <label>Username: <input id="username" value="guest" /></label>
+      <button id="login">Get Token</button>
+    </div>
+
+    <p><strong>Token:</strong> <span id="token">(none)</span></p>
+    <p><strong>wsid:</strong> <span id="wsid">(none)</span></p>
+
+    <div>
+      <input id="room" placeholder="Room ID (e.g. general)" />
+      <button id="createRoom">Create Room</button>
+      <button id="joinRoom">Join Room</button>
+      <button id="leaveRoom">Leave Room</button>
+    </div>
+
+    <div>
+      <button id="connect">Connect WS</button>
+      <button id="disconnect">Disconnect</button>
+    </div>
+
+    <div>
+      <input id="msg" placeholder="Type message..." />
+      <button id="send">Send</button>
+    </div>
+
+    <h3>Log</h3>
+    <div class="log-controls">
+      <button id="clearLog">Clear</button>
+      <label><input id="autoScroll" type="checkbox" checked> Autoscroll</label>
+    </div>
+    <div id="log" class="log"></div>
+
+    <script>
+      // === UI elements ===
+      const logEl = document.getElementById('log');
+      const tokenSpan = document.getElementById('token');
+      const wsidSpan = document.getElementById('wsid');
+      const usernameEl = document.getElementById('username');
+      const roomEl = document.getElementById('room');
+      const autoScrollEl = document.getElementById('autoScroll');
+      const clearBtn = document.getElementById('clearLog');
+
+      let token = null;
+      let ws = null;
+      const MAX_LOG = 300;
+
+      // === Logging ===
+      function now() {
+        const d = new Date();
+        return d.toTimeString().slice(0, 8);
+      }
+      function addLog(kind, title, payload) {
+        const row = document.createElement('div');
+        row.className = 'log-entry';
+        const t = document.createElement('div');
+        t.className = 'time';
+        t.textContent = now();
+        const b = document.createElement('span');
+        b.className = 'badge ' + kind;
+        b.textContent = kind.toUpperCase();
+        const text = document.createElement('div');
+        text.className = 'text';
+        const head = document.createElement('div');
+        head.textContent = title;
+        text.appendChild(head);
+        if (payload !== undefined && payload !== null && payload !== '') {
+          const pre = document.createElement('pre');
+          if (typeof payload === 'string') pre.textContent = payload;
+          else pre.textContent = JSON.stringify(payload, null, 2);
+          text.appendChild(pre);
+        }
+        row.appendChild(t);
+        row.appendChild(b);
+        row.appendChild(text);
+        logEl.appendChild(row);
+        while (logEl.children.length > MAX_LOG) logEl.removeChild(logEl.firstChild);
+        if (autoScrollEl.checked) logEl.scrollTop = logEl.scrollHeight;
+      }
+      clearBtn.onclick = () => { logEl.innerHTML = ''; };
+
+      // === Sticky wsid helpers ===
+      function getWsid() { return localStorage.getItem('wsid'); }
+      function setWsid(id) { localStorage.setItem('wsid', id); wsidSpan.textContent = id; }
+
+      // === Auth ===
+      document.getElementById('login').onclick = async () => {
+        const res = await fetch('/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: usernameEl.value || 'guest' })
+        });
+        const data = await res.json();
+        token = data.token;
+        tokenSpan.textContent = token ? token.slice(0, 24) + '…' : '(none)';
+        addLog('info', 'Got token');
+      };
+
+      // === Room actions ===
+      document.getElementById('createRoom').onclick = async () => {
+        const desired = roomEl.value.trim();
+        const res = await fetch('/rooms', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(desired ? { roomId: desired } : {})
+        });
+        const data = await res.json();
+        if (data.roomId) {
+          roomEl.value = data.roomId;
+          addLog('info', 'Room created', data.roomId);
+        } else {
+          addLog('err', 'Create room failed', data);
+        }
+      };
+      document.getElementById('joinRoom').onclick = () => {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return addLog('err', 'WS not open');
+        const room = roomEl.value.trim();
+        if (!room) return addLog('err', 'Enter room id first');
+        ws.send(JSON.stringify({ type: 'join', room }));
+        addLog('out', 'Join request', room);
+      };
+      document.getElementById('leaveRoom').onclick = () => {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return addLog('err', 'WS not open');
+        ws.send(JSON.stringify({ type: 'leave' }));
+        addLog('out', 'Leave room');
+      };
+
+      // === WebSocket connect/disconnect ===
+      document.getElementById('connect').onclick = () => {
+        if (!token) return addLog('err', 'Get a token first');
+        const wsid = getWsid();
+        const room = roomEl.value.trim();
+        const params = { token, wsid: wsid || '' };
+        if (room) params.room = room;
+        const qs = new URLSearchParams(params).toString();
+        ws = new WebSocket(`${location.origin.replace(/^http/, 'ws')}/?${qs}`);
+        ws.onopen = () => addLog('info', 'WS open');
+        ws.onmessage = (evt) => {
+          let msg;
+          try { msg = JSON.parse(evt.data); } catch { msg = evt.data; }
+          addLog('in', 'Message', msg);
+          if (msg.type === 'welcome' && msg.wsid) setWsid(msg.wsid);
+          if (msg.type === 'joined') addLog('info', `Joined room: ${msg.room}`);
+          if (msg.type === 'left') addLog('info', 'Left room');
+        };
+        ws.onclose = (evt) => addLog('info', `WS close ${evt.code}`, evt.reason || '');
+        ws.onerror = (err) => addLog('err', 'WS error', err.message || err);
+      };
+      document.getElementById('disconnect').onclick = () => {
+        if (ws && ws.readyState === WebSocket.OPEN) ws.close(1000, 'Client requested');
+      };
+
+      // === Send chat message ===
+      document.getElementById('send').onclick = () => {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return addLog('err', 'WS not open');
+        const text = document.getElementById('msg').value;
+        ws.send(JSON.stringify({ type: 'text', text }));
+        addLog('out', '→ Sent', text);
+      };
+
+      // === Load stored wsid ===
+      const existing = getWsid();
+      if (existing) wsidSpan.textContent = existing;
+    </script>
+  </body>
+</html>
